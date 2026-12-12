@@ -1,0 +1,13 @@
+name: verify-tag
+
+on:
+  push:
+    tags:
+      - '*'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    uses: servil-software-factory/.github/.github/workflows/verify-bolt-tag.yml@279dc30b429a323e9fda032c2d02774ca6cd0fc5
