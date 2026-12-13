@@ -34,11 +34,23 @@ criteria = "agent-safe-to-deploy"
 version = "0.12.0+45a23f074c045ba970b00cd1a96d568fee8f7138"
 notes = "Line-by-line / byte-for-byte verification of all 70 source, assembly, and test files plus Cargo.toml.orig and CHANGELOG.md against servil-software-factory/BLAKE3@45a23f074c045ba970b00cd1a96d568fee8f7138 (also audited in servil-software-factory/git-bolt)."
 
+[[audits.blake3-servil-core]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+version = "0.20.0+5d7c17810c5c5d1cd4ccf6d8df2e6f29d504d822"
+notes = "First-party Servil Software Factory release v0.20.0+blake3-fe0acd928abee9e8997d74321e5a7ed944fb6a87e2ded43b677803d089d38ac1 (commit b11ce5e5f980; byte-reproducible .crate SHA-256 7c228752fe5d5886ec5c7ac3b915c969931eb6e5cb340631e3348f8f281726dc, BLAKE3 ccbc34176ddc8bfd5f5c85e650fdfc710618525db65cc99431077bb3c3391109): Tier 1 Windows x86-64, 20/20 long-proofs, 13/13 release-check, two-family cumulative high-reasoning audits (Gemini 3.1 Pro + GPT-5.4)."
+
 [[audits.blake3-servil-version]]
 who = "Devon Jonte <devonjonte@users.noreply.github.com>"
 criteria = "agent-safe-to-deploy"
 version = "0.12.0+45a23f074c045ba970b00cd1a96d568fee8f7138"
 notes = "Full line-by-line audit of Cargo.toml, build.rs, build_version.rs, and src/lib.rs: zero unsafe, #![no_std] lib exposing BUILD_VERSION, build script derives git/package build version metadata."
+
+[[audits.blake3-servil-version]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+version = "0.20.0+5d7c17810c5c5d1cd4ccf6d8df2e6f29d504d822"
+notes = "First-party Servil Software Factory zero-unsafe no_std version-metadata crate for v0.20.0 (byte-reproducible .crate SHA-256 925ffc479a6f7190cda725b45a2794895a695a5486fc216d61e6c6e897cbae16, BLAKE3 ac40d1b0ff464930e94830dcc6bd088a578c197e9630e783d58fb534cc7e6228)."
 
 [[audits.cfg-if]]
 who = "Devon Jonte <devonjonte@users.noreply.github.com>"
@@ -147,6 +159,12 @@ who = "John Servil <johnservil@users.noreply.github.com>"
 criteria = "agent-safe-to-deploy"
 delta = "1.2.0 -> 1.2.1"
 notes = "First-party Servil Software Factory release v1.2.1+blake3-2568db003072d1873a5421bb06fb47605848f7589e3de23265c790e6154ee8cd (commit 7f6eef28; byte-reproducible .crate SHA-256 44889ca356e4aa1ee4d6e586e549bdb4af5e2dfa89a7d0b75f2a83294697d0aa, BLAKE3 59c5e0b29a617a3cfdcb4d84638b886930506dc5201453ad6a69a25eb475cf3c): two-family Simplicity + RC audit (gpt-6.2-astra + claude-opus-5.5), 0 unsafe, 0 debug_assert!, 0 Drop impls, 72/72 tests, 16/16 planted-fault controls, clean-$HOME smoke test."
+
+[[audits.git-bolt]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+delta = "1.2.1 -> 1.3.0"
+notes = "First-party Servil Software Factory release v1.3.0+blake3-eac202bc277e4893a1b4e60d2614218e7ecc7f9a89136ca967d9fc79ac178efd (commit 30c1a8c1; 3-builder reproducible .crate SHA-256 3231155e7ad12cc873b4b7cf6ba34036bae97a960972a07270d6eca11f76bce7, BLAKE3 41a11f914b0e550963bcc508f90a13ce1c82672c7eb37f16f5646d5198de7f65): Tier 1 Windows, blake3-servil-core 0.20.0, 0 third-party deps, 0 cargo-vet exemptions, #![forbid(unsafe_code)], two-family cumulative high-reasoning audits (Gemini 3.1 Pro + GPT-5.4)."
 
 [[audits.icu_locale_core]]
 who = "Devon Jonte <devonjonte@users.noreply.github.com>"
@@ -268,17 +286,35 @@ criteria = "agent-safe-to-deploy"
 delta = "1.0.228 -> 1.0.229"
 notes = "Line-by-line review of 1.0.228 -> 1.0.229 diff: pins serde_core =1.0.229, bumps serde_derive MSRV cfg 61 -> 71, reborrow cleanup &mut *self.0, gates feature(never_type) on docsrs, clippy::empty_enums lint rename."
 
+[[audits.serde]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+delta = "1.0.229 -> 1.0.230"
+notes = "Line-by-line review of 1.0.229 -> 1.0.230 diff: removes legacy pre-1.64 cfg gates (no_core_cstr, no_target_has_atomic) in crate_root.rs and de/impls.rs; zero new unsafe."
+
 [[audits.serde_core]]
 who = "Devon Jonte <devonjonte@users.noreply.github.com>"
 criteria = "agent-safe-to-deploy"
 delta = "1.0.228 -> 1.0.229"
 notes = "Line-by-line review of 1.0.228 -> 1.0.229 diff: bumps serde_derive MSRV cfg 61 -> 71 in build.rs, reborrow cleanup &mut *self.0 in de/impls.rs, clippy::empty_enums lint rename."
 
+[[audits.serde_core]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+delta = "1.0.229 -> 1.0.230"
+notes = "Line-by-line review of 1.0.229 -> 1.0.230 diff: removes legacy pre-1.64 cfg gates (no_core_cstr, no_target_has_atomic) in crate_root.rs and de/impls.rs; zero new unsafe."
+
 [[audits.serde_derive]]
 who = "Devon Jonte <devonjonte@users.noreply.github.com>"
 criteria = "agent-safe-to-deploy"
 delta = "1.0.228 -> 1.0.229"
 notes = "Line-by-line delta audit: zero unsafe; migrates syn 2 -> 3 AST types, replaces iterator chains with explicit loops and let-else, explicit Result match arms."
+
+[[audits.serde_derive]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+delta = "1.0.229 -> 1.0.230"
+notes = "Line-by-line review of 1.0.229 -> 1.0.230 diff: removes #[automatically_derived] from inherent remote-impl blocks in de.rs and ser.rs and bumps html_root_url; zero unsafe."
 
 [[audits.simd-adler32]]
 who = "Devon Jonte <devonjonte@users.noreply.github.com>"

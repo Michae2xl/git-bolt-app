@@ -91,7 +91,7 @@ version = "0.103.17"
 criteria = "agent-safe-to-deploy"
 
 [[exemptions.serde_json]]
-version = "1.0.154"
+version = "1.0.157"
 criteria = "agent-safe-to-deploy"
 
 [[exemptions.syn]]
