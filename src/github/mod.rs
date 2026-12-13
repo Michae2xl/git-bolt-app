@@ -1,26 +1,27 @@
 //! GitHub App JWT authentication and Check Runs API client.
 
 use aws_lc_rs::rand::SystemRandom;
-use aws_lc_rs::rsa::KeyPair as RsaKeyPair;
+mod crypto;
+mod http;
+
 use aws_lc_rs::signature::RSA_PKCS1_SHA256;
+pub(crate) use crypto::{BASE64_STD, base64_encode};
+use crypto::{base64url_encode, decode_rsa_private_key_pem};
+use http::{
+    build_tls_config, connect_with_timeout, exchange_http, parse_api_base, sanitize_preview,
+    validate_printable_ascii,
+};
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const CHECK_RUN_NAME: &str = "git-bolt";
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_HEADER_BYTES: usize = 64 * 1024;
-const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
-const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_INTERIM_RESPONSES: usize = 4;
 /// GitHub installation access tokens live for 60 minutes; reuse cached tokens for 50 minutes
 /// to avoid hitting the per-installation token creation rate limit under bursty webhook traffic.
 const INSTALL_TOKEN_CACHE_TTL: Duration = Duration::from_secs(50 * 60);
@@ -79,14 +80,85 @@ struct PullRequestResp {
     head: PrBranchRef,
 }
 
+/// Typed GitHub Check Run conclusion (prevents invalid conclusion strings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckConclusion {
+    Success,
+    Failure,
+}
+
+impl CheckConclusion {
+    pub fn as_api_str(self) -> &'static str {
+        match self {
+            CheckConclusion::Success => "success",
+            CheckConclusion::Failure => "failure",
+        }
+    }
+}
+
+/// Typed pull request lifecycle state from the GitHub REST API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrState {
+    Open,
+    Closed,
+    Other(String),
+}
+
+impl PrState {
+    pub fn from_api(s: &str) -> Self {
+        match s {
+            "open" => PrState::Open,
+            "closed" => PrState::Closed,
+            other => PrState::Other(other.to_owned()),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            PrState::Open => "open",
+            PrState::Closed => "closed",
+            PrState::Other(s) => s.as_str(),
+        }
+    }
+}
+
+/// Typed pull request mergeability state from the GitHub REST API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mergeability {
+    Clean,
+    HasHooks,
+    Unknown,
+    Other(String),
+}
+
+impl Mergeability {
+    pub fn from_api(s: Option<&str>) -> Self {
+        match s.unwrap_or("") {
+            "clean" => Mergeability::Clean,
+            "has_hooks" => Mergeability::HasHooks,
+            "" | "unknown" => Mergeability::Unknown,
+            other => Mergeability::Other(other.to_owned()),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Mergeability::Clean => "clean",
+            Mergeability::HasHooks => "has_hooks",
+            Mergeability::Unknown => "unknown",
+            Mergeability::Other(s) => s.as_str(),
+        }
+    }
+}
+
 /// Metadata for a pull request retrieved from the GitHub REST API before merge-time stamping.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullRequestDetails {
     pub number: u64,
-    pub state: String,
+    pub state: PrState,
     pub draft: bool,
     pub mergeable: Option<bool>,
-    pub mergeable_state: String,
+    pub mergeable_state: Mergeability,
     pub title: String,
     pub base_ref: String,
     pub base_sha: String,
@@ -95,15 +167,16 @@ pub struct PullRequestDetails {
 
 /// Validate that a pull request is currently open, non-draft, cleanly mergeable with all
 /// required checks/reviews satisfied (`mergeable == Some(true)` and `mergeable_state` is
-/// `"clean"` or `"has_hooks"`), and optionally matches an expected head SHA.
+/// `Clean` or `HasHooks`), and optionally matches an expected head SHA.
 pub fn validate_pr_mergeable(
     pr: &PullRequestDetails,
     expected_head_sha: Option<&str>,
 ) -> Result<(), String> {
-    if pr.state != "open" {
+    if pr.state != PrState::Open {
         return Err(format!(
             "pull request #{} is not open (state: {})",
-            pr.number, pr.state
+            pr.number,
+            pr.state.as_str()
         ));
     }
     if pr.draft {
@@ -120,15 +193,17 @@ pub fn validate_pr_mergeable(
             pr.number, pr.head_sha, exp
         ));
     }
-    match (pr.mergeable, pr.mergeable_state.as_str()) {
-        (Some(true), "clean" | "has_hooks") => Ok(()),
-        (None, _) | (_, "unknown" | "") => Err(format!(
+    match (pr.mergeable, &pr.mergeable_state) {
+        (Some(true), Mergeability::Clean | Mergeability::HasHooks) => Ok(()),
+        (None, _) | (_, Mergeability::Unknown) => Err(format!(
             "GitHub is still computing mergeability for pull request #{}; retry `/bolt-merge` shortly",
             pr.number
         )),
         (_, state) => Err(format!(
-            "pull request #{} is not cleanly mergeable (mergeable={:?}, mergeable_state={state:?}); required reviews, status checks, or conflict resolution must pass first",
-            pr.number, pr.mergeable
+            "pull request #{} is not cleanly mergeable (mergeable={:?}, mergeable_state={:?}); required reviews, status checks, or conflict resolution must pass first",
+            pr.number,
+            pr.mergeable,
+            state.as_str()
         )),
     }
 }
@@ -136,572 +211,6 @@ pub fn validate_pr_mergeable(
 /// Return `true` only for GitHub collaborator permission levels authorized to merge PRs.
 pub fn can_merge_permission(permission: &str) -> bool {
     matches!(permission, "admin" | "maintain" | "write")
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct Endpoint {
-    https: bool,
-    /// Host without IPv6 brackets (used for DNS lookup and TLS SNI / IP SAN).
-    host: String,
-    /// Exact value for the HTTP/1.1 `Host` header (brackets preserved for IPv6; `:port` if non-default).
-    host_header: String,
-    port: u16,
-    /// Normalized path prefix (either empty or starting with `/` and without trailing `/`).
-    base_path: String,
-}
-
-fn sanitize_preview(s: &str, max_chars: usize) -> String {
-    s.chars()
-        .take(max_chars)
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
-}
-
-fn parse_ascii_u64(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse().ok()
-}
-
-fn parse_ascii_u16(s: &str) -> Option<u16> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse().ok()
-}
-
-fn validate_printable_ascii(label: &str, value: &str) -> Result<(), String> {
-    if value.is_empty() || !value.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
-        return Err(format!("{label} contains invalid characters"));
-    }
-    Ok(())
-}
-
-fn validate_repo_segment(label: &str, segment: &str) -> Result<(), String> {
-    if segment.is_empty()
-        || segment == "."
-        || segment == ".."
-        || !segment
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Err(format!("invalid {label} path segment"));
-    }
-    Ok(())
-}
-
-fn validate_commit_sha(sha: &str) -> Result<(), String> {
-    if !(sha.len() == 40 || sha.len() == 64)
-        || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return Err("invalid commit SHA path segment".to_string());
-    }
-    Ok(())
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
-}
-
-fn parse_api_base(api_base: &str) -> Result<Endpoint, String> {
-    let (https, rest) = if let Some(r) = api_base.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = api_base.strip_prefix("http://") {
-        (false, r)
-    } else {
-        return Err(format!(
-            "unsupported api_base scheme: {}",
-            sanitize_preview(api_base, 128)
-        ));
-    };
-
-    let default_port = if https { 443 } else { 80 };
-    let (authority, raw_path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, ""),
-    };
-
-    if authority.is_empty()
-        || authority.contains('@')
-        || authority.contains('?')
-        || authority.contains('#')
-        || !authority.bytes().all(|b| (0x21..=0x7e).contains(&b))
-    {
-        return Err("invalid api_base authority".to_string());
-    }
-
-    let (host, port, is_ipv6) = if let Some(after_open) = authority.strip_prefix('[') {
-        let close = after_open
-            .find(']')
-            .ok_or_else(|| "unterminated IPv6 literal in api_base".to_string())?;
-        let host_part = &after_open[..close];
-        host_part
-            .parse::<Ipv6Addr>()
-            .map_err(|_| "invalid IPv6 literal in api_base".to_string())?;
-        let tail = &after_open[close + 1..];
-        let port = if tail.is_empty() {
-            default_port
-        } else if let Some(port_str) = tail.strip_prefix(':') {
-            parse_port(port_str)?
-        } else {
-            return Err("invalid authority after IPv6 literal".to_string());
-        };
-        (host_part.to_string(), port, true)
-    } else if let Some((h, port_str)) = authority.rsplit_once(':') {
-        if h.contains(':') {
-            return Err("unbracketed IPv6 literal in api_base".to_string());
-        }
-        (h.to_string(), parse_port(port_str)?, false)
-    } else {
-        (authority.to_string(), default_port, false)
-    };
-
-    if host.is_empty()
-        || (!is_ipv6
-            && !host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')))
-    {
-        return Err("invalid host in api_base".to_string());
-    }
-
-    if !https && !is_loopback_host(&host) {
-        return Err("cleartext http:// api_base is permitted only for loopback hosts".to_string());
-    }
-
-    if raw_path.contains('?')
-        || raw_path.contains('#')
-        || raw_path.contains("//")
-        || raw_path.split('/').any(|s| s == "." || s == "..")
-        || !raw_path.bytes().all(|b| (0x21..=0x7e).contains(&b))
-    {
-        return Err("invalid base path in api_base".to_string());
-    }
-    let base_path = raw_path.trim_end_matches('/').to_string();
-
-    let host_for_header = if is_ipv6 {
-        format!("[{host}]")
-    } else {
-        host.clone()
-    };
-    let host_header = if port == default_port {
-        host_for_header
-    } else {
-        format!("{host_for_header}:{port}")
-    };
-
-    Ok(Endpoint {
-        https,
-        host,
-        host_header,
-        port,
-        base_path,
-    })
-}
-
-fn parse_port(port_str: &str) -> Result<u16, String> {
-    let port = parse_ascii_u16(port_str).ok_or_else(|| "invalid port in api_base".to_string())?;
-    if port == 0 {
-        return Err("port 0 is not allowed in api_base".to_string());
-    }
-    Ok(port)
-}
-
-/// A `TcpStream` wrapper that enforces an overall deadline across all reads and writes.
-struct DeadlineStream {
-    inner: TcpStream,
-    deadline: Instant,
-}
-
-impl DeadlineStream {
-    fn new(inner: TcpStream, timeout: Duration) -> Self {
-        Self {
-            inner,
-            deadline: Instant::now() + timeout,
-        }
-    }
-
-    fn remaining(&self) -> io::Result<Duration> {
-        self.deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "HTTP request timed out"))
-    }
-
-    fn map_timeout(err: io::Error) -> io::Error {
-        if matches!(
-            err.kind(),
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-        ) {
-            io::Error::new(io::ErrorKind::TimedOut, "HTTP request timed out")
-        } else {
-            err
-        }
-    }
-}
-
-impl Read for DeadlineStream {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let rem = self.remaining()?;
-        self.inner.set_read_timeout(Some(rem))?;
-        self.inner.read(buf).map_err(Self::map_timeout)
-    }
-}
-
-impl Write for DeadlineStream {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let rem = self.remaining()?;
-        self.inner.set_write_timeout(Some(rem))?;
-        self.inner.write(buf).map_err(Self::map_timeout)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        let rem = self.remaining()?;
-        self.inner.set_write_timeout(Some(rem))?;
-        self.inner.flush().map_err(Self::map_timeout)
-    }
-}
-
-fn connect_with_timeout(
-    host: &str,
-    port: u16,
-    require_loopback: bool,
-) -> Result<DeadlineStream, String> {
-    let mut addrs: Vec<SocketAddr> = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| format!("DNS resolution failed for {host}:{port}: {e}"))?
-        .collect();
-    if require_loopback {
-        addrs.retain(|a| a.ip().is_loopback());
-    }
-    if addrs.is_empty() {
-        return Err(if require_loopback {
-            format!("no loopback socket addresses resolved for {host}:{port}")
-        } else {
-            format!("no socket addresses resolved for {host}:{port}")
-        });
-    }
-
-    let deadline = Instant::now() + CONNECT_TIMEOUT;
-    let mut last_err = None;
-    for (idx, addr) in addrs.iter().enumerate() {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            break;
-        };
-        if remaining.is_zero() {
-            break;
-        }
-        // Divide remaining connect budget across untried addresses so one blackholed
-        // address (e.g., unreachable IPv6) cannot starve the remaining addresses.
-        let left = (addrs.len() - idx) as u32;
-        let attempt_timeout = remaining
-            .checked_div(left)
-            .unwrap_or(remaining)
-            .max(Duration::from_millis(250))
-            .min(remaining);
-        match TcpStream::connect_timeout(addr, attempt_timeout) {
-            Ok(stream) => return Ok(DeadlineStream::new(stream, HTTP_TIMEOUT)),
-            Err(e) => last_err = Some(e),
-        }
-    }
-
-    match last_err {
-        Some(e) => Err(format!("TCP connect to {host}:{port} failed: {e}")),
-        None => Err(format!("TCP connect to {host}:{port} timed out")),
-    }
-}
-
-#[derive(Debug)]
-struct HttpResponse {
-    status: u16,
-    body: Vec<u8>,
-}
-
-fn read_bounded_line<R: BufRead>(
-    reader: &mut R,
-    total_bytes: &mut usize,
-    max_total_bytes: usize,
-    label: &str,
-) -> Result<String, String> {
-    let mut raw = Vec::new();
-    loop {
-        let available = reader
-            .fill_buf()
-            .map_err(|e| format!("reading {label} failed: {e}"))?;
-        if available.is_empty() {
-            return Err(format!("unexpected EOF while reading {label}"));
-        }
-        let newline_pos = available.iter().position(|&b| b == b'\n');
-        let take = newline_pos.map_or(available.len(), |i| i + 1);
-        *total_bytes = total_bytes
-            .checked_add(take)
-            .ok_or_else(|| format!("{label} exceeds size limit"))?;
-        if *total_bytes > max_total_bytes {
-            return Err(format!("{label} exceeds {max_total_bytes} bytes"));
-        }
-        raw.extend_from_slice(&available[..take]);
-        reader.consume(take);
-        if newline_pos.is_some() {
-            break;
-        }
-    }
-
-    if raw.ends_with(b"\n") {
-        raw.pop();
-    }
-    if raw.ends_with(b"\r") {
-        raw.pop();
-    }
-    String::from_utf8(raw).map_err(|_| format!("{label} is not valid UTF-8"))
-}
-
-fn read_bounded_body<R: Read>(mut reader: R, label: &str) -> Result<Vec<u8>, String> {
-    let mut body = Vec::new();
-    let limit = MAX_RESPONSE_BYTES + 1;
-    reader
-        .by_ref()
-        .take(limit)
-        .read_to_end(&mut body)
-        .map_err(|e| format!("reading {label} body failed: {e}"))?;
-    if body.len() as u64 > MAX_RESPONSE_BYTES {
-        return Err(format!(
-            "HTTP response body exceeds {MAX_RESPONSE_BYTES} bytes"
-        ));
-    }
-    Ok(body)
-}
-
-fn read_chunked_body<R: BufRead>(
-    reader: &mut R,
-    total_header_bytes: &mut usize,
-) -> Result<Vec<u8>, String> {
-    let mut body = Vec::new();
-    loop {
-        let mut line_bytes = 0usize;
-        let line = read_bounded_line(
-            reader,
-            &mut line_bytes,
-            MAX_CHUNK_LINE_BYTES,
-            "HTTP chunk size line",
-        )?;
-        let size_hex = line.split(';').next().unwrap_or("").trim();
-        if size_hex.is_empty()
-            || size_hex.len() > 16
-            || !size_hex.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Err("invalid HTTP chunk size".to_string());
-        }
-        let chunk_size =
-            u64::from_str_radix(size_hex, 16).map_err(|_| "invalid HTTP chunk size".to_string())?;
-        if chunk_size == 0 {
-            // Consume optional trailer headers until the terminating empty line.
-            loop {
-                let trailer = read_bounded_line(
-                    reader,
-                    total_header_bytes,
-                    MAX_HEADER_BYTES,
-                    "HTTP chunk trailers",
-                )?;
-                if trailer.is_empty() {
-                    break;
-                }
-            }
-            return Ok(body);
-        }
-
-        let new_total = (body.len() as u64)
-            .checked_add(chunk_size)
-            .ok_or_else(|| "HTTP chunked response size overflow".to_string())?;
-        if new_total > MAX_RESPONSE_BYTES {
-            return Err(format!(
-                "HTTP response body exceeds {MAX_RESPONSE_BYTES} bytes"
-            ));
-        }
-
-        let start = body.len();
-        body.resize(new_total as usize, 0);
-        reader
-            .read_exact(&mut body[start..])
-            .map_err(|e| format!("reading chunked HTTP response body failed: {e}"))?;
-
-        let mut crlf = [0u8; 2];
-        reader
-            .read_exact(&mut crlf)
-            .map_err(|e| format!("reading HTTP chunk terminator failed: {e}"))?;
-        if crlf != *b"\r\n" {
-            return Err("malformed HTTP chunk terminator".to_string());
-        }
-    }
-}
-
-fn read_http_response<R: Read>(stream: R) -> Result<HttpResponse, String> {
-    let mut reader = BufReader::new(stream);
-    let mut total_header_bytes = 0usize;
-
-    let mut status: u16;
-    let mut content_length: Option<u64>;
-    let mut chunked: bool;
-    let mut interim_count = 0usize;
-
-    loop {
-        let status_line = read_bounded_line(
-            &mut reader,
-            &mut total_header_bytes,
-            MAX_HEADER_BYTES,
-            "HTTP response headers",
-        )?;
-        let mut parts = status_line.splitn(3, ' ');
-        let version = parts
-            .next()
-            .ok_or_else(|| "malformed HTTP status line".to_string())?;
-        if version != "HTTP/1.1" && version != "HTTP/1.0" {
-            return Err(format!(
-                "unsupported HTTP version in status line: {}",
-                sanitize_preview(&status_line, 128)
-            ));
-        }
-        let code_str = parts
-            .next()
-            .ok_or_else(|| "missing HTTP status code".to_string())?;
-        status = parse_ascii_u16(code_str)
-            .filter(|&c| (100..=599).contains(&c))
-            .ok_or_else(|| {
-                format!(
-                    "invalid HTTP status code: {}",
-                    sanitize_preview(code_str, 32)
-                )
-            })?;
-
-        content_length = None;
-        let mut transfer_codings: Vec<String> = Vec::new();
-
-        loop {
-            let line = read_bounded_line(
-                &mut reader,
-                &mut total_header_bytes,
-                MAX_HEADER_BYTES,
-                "HTTP response headers",
-            )?;
-            if line.is_empty() {
-                break;
-            }
-            if line.starts_with([' ', '\t']) {
-                return Err("obsolete HTTP header line folding is not supported".to_string());
-            }
-            let (name, value) = line
-                .split_once(':')
-                .ok_or_else(|| "malformed HTTP header line".to_string())?;
-            if name.is_empty() || !name.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
-                return Err("invalid HTTP header name".to_string());
-            }
-            let value = value.trim();
-
-            if name.eq_ignore_ascii_case("content-length") {
-                let len = parse_ascii_u64(value)
-                    .ok_or_else(|| "invalid Content-Length header".to_string())?;
-                if let Some(prev) = content_length
-                    && prev != len
-                {
-                    return Err("conflicting Content-Length headers".to_string());
-                }
-                content_length = Some(len);
-            } else if name.eq_ignore_ascii_case("transfer-encoding") {
-                for coding in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    transfer_codings.push(coding.to_ascii_lowercase());
-                }
-            } else if name.eq_ignore_ascii_case("content-encoding")
-                && !value.is_empty()
-                && !value.eq_ignore_ascii_case("identity")
-            {
-                return Err(format!(
-                    "unsupported Content-Encoding: {}",
-                    sanitize_preview(value, 64)
-                ));
-            }
-        }
-
-        chunked = if transfer_codings.iter().all(|c| c == "identity") {
-            false
-        } else if transfer_codings.last().is_some_and(|c| c == "chunked")
-            && transfer_codings[..transfer_codings.len() - 1]
-                .iter()
-                .all(|c| c == "identity")
-        {
-            true
-        } else {
-            return Err(format!(
-                "unsupported Transfer-Encoding: {}",
-                sanitize_preview(&transfer_codings.join(", "), 64)
-            ));
-        };
-
-        if chunked && content_length.is_some() {
-            return Err(
-                "HTTP response contains both Transfer-Encoding and Content-Length".to_string(),
-            );
-        }
-
-        if (100..200).contains(&status) && status != 101 {
-            interim_count += 1;
-            if interim_count > MAX_INTERIM_RESPONSES {
-                return Err("too many 1xx interim HTTP responses".to_string());
-            }
-            continue;
-        }
-        break;
-    }
-
-    let body = if matches!(status, 204 | 304) {
-        Vec::new()
-    } else if chunked {
-        read_chunked_body(&mut reader, &mut total_header_bytes)?
-    } else if let Some(len) = content_length {
-        if len > MAX_RESPONSE_BYTES {
-            return Err(format!(
-                "HTTP Content-Length {len} exceeds {MAX_RESPONSE_BYTES} bytes"
-            ));
-        }
-        let mut buf = vec![0u8; len as usize];
-        reader
-            .read_exact(&mut buf)
-            .map_err(|e| format!("reading HTTP response body failed: {e}"))?;
-        buf
-    } else {
-        read_bounded_body(reader, "HTTP response")?
-    };
-
-    Ok(HttpResponse { status, body })
-}
-
-fn exchange_http<S: Read + Write>(
-    mut stream: S,
-    request_bytes: &[u8],
-) -> Result<HttpResponse, String> {
-    stream
-        .write_all(request_bytes)
-        .map_err(|e| format!("writing HTTP request failed: {e}"))?;
-    stream
-        .flush()
-        .map_err(|e| format!("flushing HTTP request failed: {e}"))?;
-    read_http_response(stream)
-}
-
-fn build_tls_config() -> Arc<ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    Arc::new(
-        ClientConfig::builder_with_provider(
-            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
-        )
-        .with_safe_default_protocol_versions()
-        .expect("rustls safe default TLS protocol versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth(),
-    )
 }
 
 impl GitHubAppConfig {
@@ -867,8 +376,8 @@ impl GitHubAppConfig {
     }
 
     fn repo_path(owner: &str, repo: &str) -> Result<String, String> {
-        validate_repo_segment("owner", owner)?;
-        validate_repo_segment("repo", repo)?;
+        crate::webhook::validate_repo_segment("owner", owner)?;
+        crate::webhook::validate_repo_segment("repo", repo)?;
         Ok(format!("/repos/{owner}/{repo}"))
     }
 
@@ -883,7 +392,11 @@ impl GitHubAppConfig {
         head_sha: &str,
     ) -> Result<Option<(u64, String)>, String> {
         let base = Self::repo_path(owner, repo)?;
-        validate_commit_sha(head_sha)?;
+        if !crate::webhook::is_valid_sha(head_sha)
+            || head_sha.bytes().any(|b| b.is_ascii_uppercase())
+        {
+            return Err("invalid commit SHA path segment".to_string());
+        }
         let prs: Vec<crate::webhook::AssociatedPr> = self.call_json(
             "GET",
             &format!("{base}/commits/{head_sha}/pulls"),
@@ -903,7 +416,11 @@ impl GitHubAppConfig {
         head_sha: &str,
     ) -> Result<u64, String> {
         let base = Self::repo_path(owner, repo)?;
-        validate_commit_sha(head_sha)?;
+        if !crate::webhook::is_valid_sha(head_sha)
+            || head_sha.bytes().any(|b| b.is_ascii_uppercase())
+        {
+            return Err("invalid commit SHA path segment".to_string());
+        }
         let payload = json!({
             "name": CHECK_RUN_NAME,
             "head_sha": head_sha,
@@ -931,14 +448,14 @@ impl GitHubAppConfig {
         owner: &str,
         repo: &str,
         check_run_id: u64,
-        conclusion: &str,
+        conclusion: CheckConclusion,
         title: &str,
         summary: &str,
     ) -> Result<(), String> {
         let base = Self::repo_path(owner, repo)?;
         let payload = json!({
             "status": "completed",
-            "conclusion": conclusion,
+            "conclusion": conclusion.as_api_str(),
             "output": { "title": title, "summary": summary }
         });
         self.send_request(
@@ -1003,10 +520,10 @@ impl GitHubAppConfig {
         }
         Ok(PullRequestDetails {
             number: resp.number,
-            state: resp.state,
+            state: PrState::from_api(&resp.state),
             draft: resp.draft,
             mergeable: resp.mergeable,
-            mergeable_state: resp.mergeable_state.unwrap_or_default(),
+            mergeable_state: Mergeability::from_api(resp.mergeable_state.as_deref()),
             title: resp.title,
             base_ref: resp.base.ref_name,
             base_sha: resp.base.sha.to_ascii_lowercase(),
@@ -1036,144 +553,14 @@ impl GitHubAppConfig {
     }
 }
 
-pub(crate) const BASE64_STD: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const BASE64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-/// Encode bytes using RFC 4648 Base64 with the supplied alphabet and optional `=` padding.
-pub(crate) fn base64_encode(input: &[u8], table: &[u8; 64], pad: bool) -> String {
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(table[((n >> 18) & 0x3f) as usize] as char);
-        out.push(table[((n >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(table[((n >> 6) & 0x3f) as usize] as char);
-        } else if pad {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(table[(n & 0x3f) as usize] as char);
-        } else if pad {
-            out.push('=');
-        }
-    }
-    out
-}
-
-/// Encode bytes using unpadded URL-safe Base64 (RFC 4648 §5) for JWT segments.
-fn base64url_encode(input: &[u8]) -> String {
-    base64_encode(input, BASE64_URL, false)
-}
-
-/// Decode standard Base64 (RFC 4648 §4) ignoring ASCII line breaks/spaces, rejecting
-/// non-canonical padding bits, misplaced `=`, or invalid alphabet bytes.
-fn decode_base64_standard(input: &str) -> Result<Vec<u8>, String> {
-    let mut clean = Vec::with_capacity(input.len());
-    for &b in input.as_bytes() {
-        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-            continue;
-        }
-        clean.push(b);
-    }
-    if clean.is_empty() || !clean.len().is_multiple_of(4) {
-        return Err("base64 length must be a non-zero multiple of 4".to_string());
-    }
-    let val = |b: u8| -> Result<u8, String> {
-        match b {
-            b'A'..=b'Z' => Ok(b - b'A'),
-            b'a'..=b'z' => Ok(b - b'a' + 26),
-            b'0'..=b'9' => Ok(b - b'0' + 52),
-            b'+' => Ok(62),
-            b'/' => Ok(63),
-            _ => Err("invalid base64 byte".to_string()),
-        }
-    };
-    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    let (quads, _) = clean.as_chunks::<4>();
-    let num_quads = quads.len();
-    for (qi, q) in quads.iter().enumerate() {
-        let is_last = qi + 1 == num_quads;
-        if q[0] == b'=' || q[1] == b'=' {
-            return Err("invalid base64 padding".to_string());
-        }
-        let v0 = val(q[0])?;
-        let v1 = val(q[1])?;
-        if q[2] == b'=' {
-            if !is_last || q[3] != b'=' || (v1 & 0x0f) != 0 {
-                return Err("invalid base64 padding".to_string());
-            }
-            out.push((v0 << 2) | (v1 >> 4));
-        } else if q[3] == b'=' {
-            if !is_last {
-                return Err("invalid base64 padding".to_string());
-            }
-            let v2 = val(q[2])?;
-            if (v2 & 0x03) != 0 {
-                return Err("non-canonical base64 padding bits".to_string());
-            }
-            out.push((v0 << 2) | (v1 >> 4));
-            out.push((v1 << 4) | (v2 >> 2));
-        } else {
-            let v2 = val(q[2])?;
-            let v3 = val(q[3])?;
-            out.push((v0 << 2) | (v1 >> 4));
-            out.push((v1 << 4) | (v2 >> 2));
-            out.push((v2 << 6) | v3);
-        }
-    }
-    Ok(out)
-}
-
-/// Parse a PEM-encoded RSA private key (PKCS#1 `BEGIN RSA PRIVATE KEY` or
-/// PKCS#8 `BEGIN PRIVATE KEY`) into an `aws-lc-rs` `KeyPair`.
-fn decode_rsa_private_key_pem(pem: &[u8]) -> Result<RsaKeyPair, String> {
-    let text = std::str::from_utf8(pem).map_err(|_| "PEM is not valid UTF-8".to_string())?;
-    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
-    let header = lines.next().ok_or_else(|| "empty PEM input".to_string())?;
-    let (expected_footer, is_pkcs8) = match header {
-        "-----BEGIN RSA PRIVATE KEY-----" => ("-----END RSA PRIVATE KEY-----", false),
-        "-----BEGIN PRIVATE KEY-----" => ("-----END PRIVATE KEY-----", true),
-        _ => return Err("unsupported PEM header".to_string()),
-    };
-    let mut body = String::new();
-    let mut saw_footer = false;
-    for line in lines {
-        if line == expected_footer {
-            saw_footer = true;
-            break;
-        }
-        if line.starts_with("-----") {
-            return Err("unexpected PEM boundary".to_string());
-        }
-        body.push_str(line);
-    }
-    if !saw_footer {
-        return Err("missing PEM footer".to_string());
-    }
-    // Reject trailing non-whitespace content after the closing boundary.
-    let after_footer = text
-        .split_once(expected_footer)
-        .map(|(_, rest)| rest)
-        .unwrap_or("");
-    if !after_footer.trim().is_empty() {
-        return Err("unexpected trailing data after PEM footer".to_string());
-    }
-    let der = decode_base64_standard(&body)?;
-    if is_pkcs8 {
-        RsaKeyPair::from_pkcs8(&der).map_err(|_| "invalid PKCS#8 RSA key".to_string())
-    } else {
-        RsaKeyPair::from_der(&der).map_err(|_| "invalid PKCS#1 RSA key".to_string())
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::crypto::{decode_base64_standard, decode_rsa_private_key_pem};
+    use super::http::{MAX_CHUNK_LINE_BYTES, parse_api_base, read_http_response};
     use super::*;
+    use aws_lc_rs::rsa::KeyPair as RsaKeyPair;
     use std::io::Cursor;
+    use std::io::Read;
     use std::net::TcpListener;
     use std::thread;
 
@@ -1354,8 +741,16 @@ mod tests {
         let run_id = cfg.create_check_run("tok-1", "org", "demo", SHA_A).unwrap();
         assert_eq!(run_id, 777);
 
-        cfg.complete_check_run("tok-1", "org", "demo", run_id, "success", "ok", "all good")
-            .unwrap();
+        cfg.complete_check_run(
+            "tok-1",
+            "org",
+            "demo",
+            run_id,
+            CheckConclusion::Success,
+            "ok",
+            "all good",
+        )
+        .unwrap();
 
         let err = cfg
             .resolve_pr_for_commit("tok-1", "org", "demo", SHA_B)
@@ -1472,10 +867,10 @@ mod tests {
 
         let pr = cfg.get_pull_request("tok-1", "org", "demo", 42).unwrap();
         assert_eq!(pr.number, 42);
-        assert_eq!(pr.state, "open");
+        assert_eq!(pr.state, PrState::Open);
         assert!(!pr.draft);
         assert_eq!(pr.mergeable, Some(true));
-        assert_eq!(pr.mergeable_state, "clean");
+        assert_eq!(pr.mergeable_state, Mergeability::Clean);
         assert_eq!(pr.base_ref, "main");
         assert_eq!(pr.base_sha, SHA_B);
         assert_eq!(pr.head_sha, SHA_A);
@@ -1483,17 +878,17 @@ mod tests {
         assert!(validate_pr_mergeable(&pr, Some(SHA_B)).is_err());
 
         let mut blocked = pr.clone();
-        blocked.mergeable_state = "blocked".to_string();
+        blocked.mergeable_state = Mergeability::Other("blocked".to_string());
         assert!(validate_pr_mergeable(&blocked, None).is_err());
         let mut unknown = pr.clone();
         unknown.mergeable = None;
-        unknown.mergeable_state = "unknown".to_string();
+        unknown.mergeable_state = Mergeability::Unknown;
         assert!(validate_pr_mergeable(&unknown, None).is_err());
         let mut draft = pr.clone();
         draft.draft = true;
         assert!(validate_pr_mergeable(&draft, None).is_err());
         let mut closed = pr.clone();
-        closed.state = "closed".to_string();
+        closed.state = PrState::Closed;
         assert!(validate_pr_mergeable(&closed, None).is_err());
 
         cfg.post_issue_comment("tok-1", "org", "demo", 42, "Merged cleanly")

@@ -3,6 +3,7 @@ name = "git-bolt-app"
 version = "0.1.0"
 edition = "2024"
 description = "GitHub App that enforces git-bolt BLAKE3 commitments on every commit in pull request merge rules"
+repository = "https://github.com/servil-software-factory/git-bolt-app"
 license = "MIT OR Apache-2.0"
 
 [dependencies]

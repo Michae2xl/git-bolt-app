@@ -90,21 +90,34 @@ pub fn is_valid_branch_name(name: &str) -> bool {
     true
 }
 
+/// Validate a single GitHub owner or repository path segment (`[A-Za-z0-9._-]`,
+/// non-empty, neither `.` nor `..`).
+pub fn validate_repo_segment(label: &str, segment: &str) -> Result<(), String> {
+    if segment.is_empty()
+        || segment == "."
+        || segment == ".."
+        || !segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!("invalid {label} path segment"));
+    }
+    Ok(())
+}
+
 /// Validate that `clone_url` is a safe `https://github.com/<owner>/<repo>[.git]` URL.
 pub fn is_valid_github_clone_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://github.com/") else {
         return false;
     };
-    if rest.is_empty()
-        || rest
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-        || rest.contains("..")
-    {
+    let Some((owner, repo_raw)) = rest.split_once('/') else {
+        return false;
+    };
+    if repo_raw.contains('/') {
         return false;
     }
-    let parts: Vec<&str> = rest.split('/').collect();
-    parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty()
+    let repo = repo_raw.strip_suffix(".git").unwrap_or(repo_raw);
+    validate_repo_segment("owner", owner).is_ok() && validate_repo_segment("repo", repo).is_ok()
 }
 
 /// Normalized verification job extracted from a GitHub webhook event.

@@ -12,7 +12,9 @@
 
 #![forbid(unsafe_code)]
 
-use git_bolt_app::github::{GitHubAppConfig, can_merge_permission, validate_pr_mergeable};
+use git_bolt_app::github::{
+    CheckConclusion, GitHubAppConfig, can_merge_permission, validate_pr_mergeable,
+};
 use git_bolt_app::merge::{MergeRequest, execute_github_merge, sanitize_comment_error};
 use git_bolt_app::verify::{fetch_pr_into_bare_repo, verify_pr_commits};
 use git_bolt_app::webhook::{
@@ -181,9 +183,13 @@ fn handle_http_request(
         return (413, "payload too large\n".into());
     }
 
-    let event_name = header_value(req.headers(), "X-GitHub-Event").unwrap_or_default();
-    let sig = header_value(req.headers(), "X-Hub-Signature-256").unwrap_or_default();
-    let delivery_id = header_value(req.headers(), "X-GitHub-Delivery");
+    let event_name = header_value(req.headers(), "X-GitHub-Event")
+        .unwrap_or("")
+        .to_owned();
+    let sig = header_value(req.headers(), "X-Hub-Signature-256")
+        .unwrap_or("")
+        .to_owned();
+    let delivery_id = header_value(req.headers(), "X-GitHub-Delivery").map(str::to_owned);
 
     let mut body = Vec::new();
     if req
@@ -254,18 +260,18 @@ fn dispatch_verified_webhook(
     }
 }
 
-fn header_value(headers: &[Header], name: &str) -> Option<String> {
+fn header_value<'a>(headers: &'a [Header], name: &str) -> Option<&'a str> {
     headers
         .iter()
         .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
-        .map(|h| h.value.as_str().to_string())
+        .map(|h| h.value.as_str())
 }
 
 fn process_target(cfg: &GitHubAppConfig, target: &CheckTarget) -> Result<(), String> {
     let token = cfg.installation_token(target.installation_id)?;
     let check_id = cfg.create_check_run(&token, &target.owner, &target.repo, &target.head_sha)?;
 
-    let outcome = (|| -> Result<(String, String, String), String> {
+    let outcome = (|| -> Result<(CheckConclusion, String, String), String> {
         // Resolve base_sha for check_suite/check_run rerequests (including fork PRs); fail closed if unresolved.
         let (pr_number, base_sha) = match (target.pr_number, target.base_sha.clone()) {
             (pr, Some(base)) => (pr, base),
@@ -299,17 +305,17 @@ fn process_target(cfg: &GitHubAppConfig, target: &CheckTarget) -> Result<(), Str
         let res = verify_pr_commits(work_dir.path(), &base_sha, &target.head_sha)?;
         let (title, summary) = res.to_check_output();
         let conclusion = if res.all_verified() {
-            "success"
+            CheckConclusion::Success
         } else {
-            "failure"
+            CheckConclusion::Failure
         };
-        Ok((conclusion.to_string(), title, summary))
+        Ok((conclusion, title, summary))
     })();
 
     let (conclusion, title, summary, err) = match outcome {
         Ok((conclusion, title, summary)) => (conclusion, title, summary, None),
         Err(e) => (
-            "failure".to_string(),
+            CheckConclusion::Failure,
             "git-bolt verification error".to_string(),
             format!("Verification failed:\n\n```\n{e}\n```\n"),
             Some(e),
@@ -320,7 +326,7 @@ fn process_target(cfg: &GitHubAppConfig, target: &CheckTarget) -> Result<(), Str
         &target.owner,
         &target.repo,
         check_id,
-        &conclusion,
+        conclusion,
         &title,
         &summary,
     );

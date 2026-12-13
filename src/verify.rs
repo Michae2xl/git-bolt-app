@@ -40,19 +40,20 @@ impl PrVerification {
         self.commits.iter().filter(|c| !c.is_verified()).collect()
     }
 
+    pub fn failed_count(&self) -> usize {
+        self.commits.iter().filter(|c| !c.is_verified()).count()
+    }
+
     /// Render a concise GitHub Check Run `(title, summary_markdown)` pair.
     pub fn to_check_output(&self) -> (String, String) {
         let total = self.commits.len();
-        let failed = self.failed_commits();
-        let title = if failed.is_empty() && total > 0 {
+        let failed_count = self.failed_count();
+        let title = if failed_count == 0 && total > 0 {
             format!("All {total} commit(s) carry valid git-bolt BLAKE3 commitments")
         } else if total == 0 {
             "No commits found in pull request range".to_string()
         } else {
-            format!(
-                "{} of {total} commit(s) failed strict git-bolt verification",
-                failed.len()
-            )
+            format!("{failed_count} of {total} commit(s) failed strict git-bolt verification")
         };
 
         let mut md = String::new();
@@ -92,7 +93,7 @@ impl PrVerification {
             }
         }
 
-        if !failed.is_empty() {
+        if failed_count > 0 {
             md.push_str("\n### How to fix\n\n");
             md.push_str("1. Install and enable `git-bolt` locally:\n");
             md.push_str("   ```sh\n   git bolt enable --local\n   ```\n");
