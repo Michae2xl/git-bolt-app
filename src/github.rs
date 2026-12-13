@@ -8,9 +8,10 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const CHECK_RUN_NAME: &str = "git-bolt";
@@ -20,6 +21,10 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_INTERIM_RESPONSES: usize = 4;
+/// GitHub installation access tokens live for 60 minutes; reuse cached tokens for 50 minutes
+/// to avoid hitting the per-installation token creation rate limit under bursty webhook traffic.
+const INSTALL_TOKEN_CACHE_TTL: Duration = Duration::from_secs(50 * 60);
+const MAX_CACHED_INSTALLATIONS: usize = 4096;
 
 #[derive(Clone)]
 pub struct GitHubAppConfig {
@@ -27,6 +32,7 @@ pub struct GitHubAppConfig {
     pub private_key_pem: Vec<u8>,
     pub api_base: String,
     tls_config: Arc<ClientConfig>,
+    token_cache: Arc<Mutex<HashMap<u64, (String, Instant)>>>,
 }
 
 #[derive(Serialize)]
@@ -705,6 +711,7 @@ impl GitHubAppConfig {
             private_key_pem,
             api_base,
             tls_config: build_tls_config(),
+            token_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -824,8 +831,18 @@ impl GitHubAppConfig {
         Ok(format!("{signing_input}.{}", base64url_encode(&sig)))
     }
 
-    /// Exchange the App JWT for a repository-scoped installation access token.
+    /// Exchange the App JWT for a repository-scoped installation access token,
+    /// caching per installation for up to 50 minutes to avoid rate-limit DoS.
     pub fn installation_token(&self, installation_id: u64) -> Result<String, String> {
+        let now = Instant::now();
+        {
+            let cache = self.token_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((tok, issued_at)) = cache.get(&installation_id)
+                && now.saturating_duration_since(*issued_at) < INSTALL_TOKEN_CACHE_TTL
+            {
+                return Ok(tok.clone());
+            }
+        }
         let jwt = self.mint_jwt()?;
         let resp: InstallTokenResp = self.call_json(
             "POST",
@@ -834,6 +851,18 @@ impl GitHubAppConfig {
             None,
             "installation token request",
         )?;
+        {
+            let mut cache = self.token_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= MAX_CACHED_INSTALLATIONS {
+                cache.retain(|_, (_, ts)| {
+                    now.saturating_duration_since(*ts) < INSTALL_TOKEN_CACHE_TTL
+                });
+                if cache.len() >= MAX_CACHED_INSTALLATIONS {
+                    cache.clear();
+                }
+            }
+            cache.insert(installation_id, (resp.token.clone(), now));
+        }
         Ok(resp.token)
     }
 
@@ -844,7 +873,8 @@ impl GitHubAppConfig {
     }
 
     /// Resolve `(pr_number, base_sha)` for a commit when a `check_suite` or `check_run` rerequest
-    /// omits `pull_requests` (e.g., fork PRs). Returns `None` if no associated PR exists.
+    /// omits `pull_requests` (e.g., fork PRs). Returns `None` if no matching open PR exists,
+    /// and fails closed if multiple open PRs disagree on `base_sha`.
     pub fn resolve_pr_for_commit(
         &self,
         token: &str,
@@ -861,7 +891,7 @@ impl GitHubAppConfig {
             None,
             "resolve_pr_for_commit",
         )?;
-        Ok(prs.into_iter().next().map(|p| (p.number, p.base.sha)))
+        Ok(crate::webhook::select_unambiguous_pr(prs, head_sha)?.map(|p| (p.number, p.base.sha)))
     }
 
     /// Create an `in_progress` Check Run named `git-bolt` on `head_sha`.

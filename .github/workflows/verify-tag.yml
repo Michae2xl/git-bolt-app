@@ -10,4 +10,4 @@ permissions:
 
 jobs:
   verify:
-    uses: servil-software-factory/.github/.github/workflows/verify-bolt-tag.yml@279dc30b429a323e9fda032c2d02774ca6cd0fc5
+    uses: servil-software-factory/.github/.github/workflows/verify-bolt-tag.yml@f952a7a50d8c611a605496f7e187909b5aa4c260

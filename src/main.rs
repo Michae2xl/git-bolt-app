@@ -72,6 +72,13 @@ fn main() -> ExitCode {
     }
 }
 
+fn parse_non_empty_webhook_secret(raw: String) -> Result<Vec<u8>, String> {
+    if raw.trim().is_empty() {
+        return Err("GITHUB_WEBHOOK_SECRET must be non-empty".into());
+    }
+    Ok(raw.into_bytes())
+}
+
 fn run() -> Result<(), String> {
     let app_id: u64 = env::var("GITHUB_APP_ID")
         .map_err(|_| "GITHUB_APP_ID is required")?
@@ -87,9 +94,9 @@ fn run() -> Result<(), String> {
         return Err("GITHUB_PRIVATE_KEY_PATH or GITHUB_PRIVATE_KEY_PEM is required".into());
     };
 
-    let webhook_secret = env::var("GITHUB_WEBHOOK_SECRET")
-        .map_err(|_| "GITHUB_WEBHOOK_SECRET is required")?
-        .into_bytes();
+    let webhook_secret = parse_non_empty_webhook_secret(
+        env::var("GITHUB_WEBHOOK_SECRET").map_err(|_| "GITHUB_WEBHOOK_SECRET is required")?,
+    )?;
 
     let bind_addr = env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
     let api_base =
@@ -197,6 +204,7 @@ fn handle_http_request(
         &event_name,
         &body,
         delivery_id.as_deref(),
+        &sig,
         merge_stamping_enabled,
         deliveries,
         tx,
@@ -207,26 +215,30 @@ fn dispatch_verified_webhook(
     event_name: &str,
     body: &[u8],
     delivery_id: Option<&str>,
+    signature: &str,
     merge_stamping_enabled: bool,
     deliveries: &mut DeliveryCache,
     tx: &mpsc::SyncSender<WebhookJob>,
 ) -> (u16, String) {
-    if delivery_id.is_some_and(|did| deliveries.is_seen(did)) {
+    let Some(did) = delivery_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (400, "missing X-GitHub-Delivery header\n".into());
+    };
+    let sig_key = format!("sig:{event_name}:{signature}");
+    let did_key = format!("did:{did}");
+    if deliveries.is_seen(&did_key) || deliveries.is_seen(&sig_key) {
         return (200, "duplicate delivery\n".into());
     }
 
     match parse_webhook_job(event_name, body) {
         Ok(Some(WebhookJob::MergeCommand(_))) if !merge_stamping_enabled => {
-            if let Some(did) = delivery_id {
-                deliveries.record(did);
-            }
+            deliveries.record(&did_key);
+            deliveries.record(&sig_key);
             (200, "merge stamping disabled\n".into())
         }
         Ok(Some(job)) => {
             if tx.try_send(job).is_ok() {
-                if let Some(did) = delivery_id {
-                    deliveries.record(did);
-                }
+                deliveries.record(&did_key);
+                deliveries.record(&sig_key);
                 (202, "accepted\n".into())
             } else {
                 // Do not poison the dedupe cache on 503 so a subsequent redelivery can be accepted.
@@ -234,9 +246,8 @@ fn dispatch_verified_webhook(
             }
         }
         Ok(None) => {
-            if let Some(did) = delivery_id {
-                deliveries.record(did);
-            }
+            deliveries.record(&did_key);
+            deliveries.record(&sig_key);
             (200, "ignored\n".into())
         }
         Err(e) => (400, format!("{e}\n")),
@@ -379,7 +390,7 @@ fn process_merge_command(cfg: &GitHubAppConfig, cmd: &MergeCommand) -> Result<()
 mod tests {
     use super::*;
 
-    fn sample_pr_payload() -> Vec<u8> {
+    fn sample_pr_payload(pr_num: u64) -> Vec<u8> {
         let base = "a".repeat(40);
         let head = "b".repeat(40);
         format!(
@@ -392,7 +403,7 @@ mod tests {
                 "owner": {{ "login": "org" }}
               }},
               "pull_request": {{
-                "number": 7,
+                "number": {pr_num},
                 "base": {{ "sha": "{base}" }},
                 "head": {{ "sha": "{head}" }}
               }}
@@ -402,17 +413,94 @@ mod tests {
     }
 
     #[test]
+    fn empty_or_whitespace_webhook_secret_is_rejected() {
+        assert!(parse_non_empty_webhook_secret(String::new()).is_err());
+        assert!(parse_non_empty_webhook_secret("   \t\n ".into()).is_err());
+        assert_eq!(
+            parse_non_empty_webhook_secret("s3cr3t".into()).unwrap(),
+            b"s3cr3t"
+        );
+    }
+
+    #[test]
+    fn missing_delivery_header_and_forged_delivery_replay_are_blocked() {
+        let (tx, _rx) = mpsc::sync_channel::<WebhookJob>(4);
+        let mut deliveries = DeliveryCache::default();
+        let body = sample_pr_payload(7);
+
+        // Missing or empty X-GitHub-Delivery must be rejected fail-closed.
+        assert_eq!(
+            dispatch_verified_webhook(
+                "pull_request",
+                &body,
+                None,
+                "sha256=aaa",
+                false,
+                &mut deliveries,
+                &tx,
+            )
+            .0,
+            400
+        );
+        assert_eq!(
+            dispatch_verified_webhook(
+                "pull_request",
+                &body,
+                Some("   "),
+                "sha256=aaa",
+                false,
+                &mut deliveries,
+                &tx,
+            )
+            .0,
+            400
+        );
+
+        // First signed delivery accepted.
+        assert_eq!(
+            dispatch_verified_webhook(
+                "pull_request",
+                &body,
+                Some("delivery-real"),
+                "sha256=aaa",
+                false,
+                &mut deliveries,
+                &tx,
+            ),
+            (202, "accepted\n".to_string())
+        );
+
+        // Replaying the same captured (body, signature) with a forged fresh X-GitHub-Delivery
+        // must still be deduped via the HMAC-bound signature key.
+        assert_eq!(
+            dispatch_verified_webhook(
+                "pull_request",
+                &body,
+                Some("delivery-forged-fresh"),
+                "sha256=aaa",
+                false,
+                &mut deliveries,
+                &tx,
+            ),
+            (200, "duplicate delivery\n".to_string())
+        );
+    }
+
+    #[test]
     fn queue_full_503_does_not_poison_delivery_dedupe_cache() {
         let (tx, rx) = mpsc::sync_channel::<WebhookJob>(1);
         let mut deliveries = DeliveryCache::default();
-        let body = sample_pr_payload();
+        let body1 = sample_pr_payload(7);
+        let body2 = sample_pr_payload(8);
+        let body3 = sample_pr_payload(9);
 
         // Fill the single queue slot with delivery-1.
         assert_eq!(
             dispatch_verified_webhook(
                 "pull_request",
-                &body,
+                &body1,
                 Some("delivery-1"),
+                "sha256=111",
                 false,
                 &mut deliveries,
                 &tx,
@@ -424,8 +512,9 @@ mod tests {
         assert_eq!(
             dispatch_verified_webhook(
                 "pull_request",
-                &body,
+                &body2,
                 Some("delivery-2"),
+                "sha256=222",
                 false,
                 &mut deliveries,
                 &tx,
@@ -438,8 +527,9 @@ mod tests {
         assert_eq!(
             dispatch_verified_webhook(
                 "pull_request",
-                &body,
+                &body2,
                 Some("delivery-2"),
+                "sha256=222",
                 false,
                 &mut deliveries,
                 &tx,
@@ -451,8 +541,9 @@ mod tests {
         assert_eq!(
             dispatch_verified_webhook(
                 "pull_request",
-                &body,
+                &body2,
                 Some("delivery-2"),
+                "sha256=222",
                 false,
                 &mut deliveries,
                 &tx,
@@ -467,6 +558,7 @@ mod tests {
                 "pull_request",
                 b"not json",
                 Some("delivery-3"),
+                "sha256=bad",
                 false,
                 &mut deliveries,
                 &tx,
@@ -477,8 +569,9 @@ mod tests {
         assert_eq!(
             dispatch_verified_webhook(
                 "pull_request",
-                &body,
+                &body3,
                 Some("delivery-3"),
+                "sha256=333",
                 false,
                 &mut deliveries,
                 &tx,

@@ -188,8 +188,16 @@ struct PullRequestRef {
 }
 
 #[derive(Deserialize)]
+struct PullRequestChanges {
+    #[serde(default)]
+    base: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
 struct PullRequestEvent {
     action: String,
+    #[serde(default)]
+    changes: Option<PullRequestChanges>,
     installation: Option<InstallationRef>,
     repository: RepoRef,
     pull_request: PullRequestRef,
@@ -198,7 +206,11 @@ struct PullRequestEvent {
 #[derive(Deserialize)]
 pub(crate) struct AssociatedPr {
     pub(crate) number: u64,
+    #[serde(default)]
+    pub(crate) state: Option<String>,
     pub(crate) base: CommitRef,
+    #[serde(default)]
+    pub(crate) head: Option<CommitRef>,
 }
 
 #[derive(Deserialize)]
@@ -359,7 +371,11 @@ pub fn parse_event(event_name: &str, body: &[u8]) -> Result<Option<CheckTarget>,
         "pull_request" => {
             let ev: PullRequestEvent = serde_json::from_slice(body)
                 .map_err(|e| format!("invalid pull_request payload: {e}"))?;
-            if !matches!(ev.action.as_str(), "opened" | "synchronize" | "reopened") {
+            let base_retargeted =
+                ev.action == "edited" && ev.changes.as_ref().is_some_and(|c| c.base.is_some());
+            if !matches!(ev.action.as_str(), "opened" | "synchronize" | "reopened")
+                && !base_retargeted
+            {
                 return Ok(None);
             }
             Ok(Some(build_target(
@@ -385,7 +401,7 @@ pub fn parse_event(event_name: &str, body: &[u8]) -> Result<Option<CheckTarget>,
             if ev.action != "rerequested" {
                 return Ok(None);
             }
-            let pr = obj.pull_requests.into_iter().next();
+            let pr = select_unambiguous_pr(obj.pull_requests, &obj.head_sha)?;
             Ok(Some(build_target(
                 event_name,
                 ev.installation,
@@ -399,9 +415,114 @@ pub fn parse_event(event_name: &str, body: &[u8]) -> Result<Option<CheckTarget>,
     }
 }
 
+/// Select a single unambiguous open PR matching `head_sha` from `prs`.
+/// Fails closed if multiple matching PRs disagree on `base.sha`, preventing a
+/// smaller verified commit range from green-stamping a wider PR on the same head.
+pub(crate) fn select_unambiguous_pr(
+    prs: Vec<AssociatedPr>,
+    head_sha: &str,
+) -> Result<Option<AssociatedPr>, String> {
+    let mut matching: Vec<AssociatedPr> = prs
+        .into_iter()
+        .filter(|p| p.state.as_deref().is_none_or(|s| s == "open"))
+        .filter(|p| p.head.as_ref().is_none_or(|h| h.sha == head_sha))
+        .collect();
+    if matching.len() > 1 {
+        let first_base = &matching[0].base.sha;
+        if matching.iter().any(|p| &p.base.sha != first_base) {
+            return Err(format!(
+                "ambiguous pull request base_sha for commit {head_sha} across {} open PRs; failing closed",
+                matching.len()
+            ));
+        }
+    }
+    Ok(matching.drain(..).next())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{sign_payload, verify_signature};
+    use super::{parse_event, sign_payload, verify_signature};
+
+    #[test]
+    fn pull_request_edited_base_retarget_triggers_verification() {
+        let base = "a".repeat(40);
+        let head = "b".repeat(40);
+        let retargeted = format!(
+            r#"{{
+              "action": "edited",
+              "changes": {{ "base": {{ "ref": {{ "from": "release" }}, "sha": {{ "from": "{}" }} }} }},
+              "installation": {{ "id": 42 }},
+              "repository": {{
+                "name": "repo",
+                "clone_url": "https://github.com/org/repo.git",
+                "owner": {{ "login": "org" }}
+              }},
+              "pull_request": {{
+                "number": 7,
+                "base": {{ "sha": "{base}" }},
+                "head": {{ "sha": "{head}" }}
+              }}
+            }}"#,
+            "c".repeat(40)
+        );
+        let target = parse_event("pull_request", retargeted.as_bytes())
+            .expect("retargeted edited event must parse")
+            .expect("retargeted edited event must enqueue verification");
+        assert_eq!(target.base_sha.as_deref(), Some(base.as_str()));
+        assert_eq!(target.head_sha, head);
+
+        // Title/body edits without `changes.base` remain ignored.
+        let title_edit = format!(
+            r#"{{
+              "action": "edited",
+              "changes": {{ "title": {{ "from": "old" }} }},
+              "installation": {{ "id": 42 }},
+              "repository": {{
+                "name": "repo",
+                "clone_url": "https://github.com/org/repo.git",
+                "owner": {{ "login": "org" }}
+              }},
+              "pull_request": {{
+                "number": 7,
+                "base": {{ "sha": "{base}" }},
+                "head": {{ "sha": "{head}" }}
+              }}
+            }}"#
+        );
+        assert!(
+            parse_event("pull_request", title_edit.as_bytes())
+                .expect("title edit must parse")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rerequest_with_conflicting_pr_bases_fails_closed() {
+        let head = "b".repeat(40);
+        let payload = format!(
+            r#"{{
+              "action": "rerequested",
+              "installation": {{ "id": 42 }},
+              "repository": {{
+                "name": "repo",
+                "clone_url": "https://github.com/org/repo.git",
+                "owner": {{ "login": "org" }}
+              }},
+              "check_suite": {{
+                "head_sha": "{head}",
+                "pull_requests": [
+                  {{ "number": 1, "base": {{ "sha": "{}" }} }},
+                  {{ "number": 2, "base": {{ "sha": "{}" }} }}
+                ]
+              }}
+            }}"#,
+            "a".repeat(40),
+            "c".repeat(40)
+        );
+        let err = parse_event("check_suite", payload.as_bytes())
+            .expect_err("conflicting bases must fail closed");
+        assert!(err.contains("ambiguous"), "unexpected error: {err}");
+    }
 
     #[test]
     fn hmac_sha256_matches_rfc4231_test_case_2() {
