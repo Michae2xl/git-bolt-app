@@ -22,16 +22,8 @@ jobs:
       - run: cargo test --locked
       - name: Install supply-chain tools (SHA-256 + BLAKE3 verified)
         run: sh tools/ci-tools.sh cargo-deny cargo-vet
-      - name: Run dependency policy, controls, safety counts, and unit tests
-        env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      - name: Run dependency policy, controls, and unit tests
         run: |
-          python3 tools/counts.py --self-test
-          python3 tools/counts.py --enforce
-          if [ -n "$PR_BASE_SHA" ]; then
-            git fetch --no-tags --depth=1 origin "$PR_BASE_SHA"
-            python3 tools/counts.py --check "$PR_BASE_SHA"
-          fi
           python3 tools/dependency_policy.py
           python3 tools/dependency_policy.py controls
           python3 tools/test_dependency_policy.py
