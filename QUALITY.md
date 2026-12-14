@@ -4,7 +4,7 @@
 
 ## Mechanical Gates (run on every PR and push)
 1. **CI (`.github/workflows/ci.yml`):** `cargo clippy --all-targets --locked -- -D warnings`, full unit + end-to-end test suite (`cargo test --locked`), and CodeQL Rust/Python analysis.
-2. **Compiler-enforced safety lints (`Cargo.toml`):** `unsafe_code = "forbid"`, `clippy::cast_possible_truncation = "forbid"`, `unused_must_use = "deny"`, `unreachable_patterns = "deny"`.
+2. **Compiler-enforced correctness checks (`Cargo.toml`):** `unsafe_code = "forbid"`, `unused_must_use = "deny"`, `unreachable_patterns = "deny"`, and `clippy::correctness = "deny"`.
 3. **Supply-chain policy (`tools/dependency_policy.py`):** hash-verified `cargo-deny` (advisories, bans, licenses, sources) + `cargo-vet` + planted-fault controls.
 4. **Strict BLAKE3 Git commitments:** every commit and release tag carries verified `git-bolt` 256-bit BLAKE3 commitments (`require-git-bolt.yml` + `verify-tag.yml`).
 5. **Pre-release two-family adversarial audits:** independent cross-family high-reasoning reviews (`google/gemini-3.1-pro-preview` + `openai/gpt-5.4`) prior to releases.

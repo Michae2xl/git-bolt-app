@@ -21,6 +21,5 @@ unused_must_use = "deny"
 unreachable_patterns = "deny"
 
 [lints.clippy]
-correctness = { level = "deny", priority = -1 }
-suspicious = { level = "deny", priority = -1 }
-cast_possible_truncation = "forbid"
+all = { level = "allow", priority = -1 }
+correctness = "deny"

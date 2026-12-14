@@ -441,7 +441,6 @@ impl GitHubAppConfig {
     }
 
     /// Complete a Check Run with `conclusion`, `title`, and Markdown `summary`.
-    #[allow(clippy::too_many_arguments)]
     pub fn complete_check_run(
         &self,
         token: &str,

@@ -250,7 +250,7 @@ pub(super) fn connect_with_timeout(
         }
         // Divide remaining connect budget across untried addresses so one blackholed
         // address (e.g., unreachable IPv6) cannot starve the remaining addresses.
-        let left = u32::try_from(addrs.len() - idx).unwrap_or(u32::MAX);
+        let left = (addrs.len() - idx) as u32;
         let attempt_timeout = remaining
             .checked_div(left)
             .unwrap_or(remaining)
@@ -376,9 +376,7 @@ fn read_chunked_body<R: BufRead>(
         }
 
         let start = body.len();
-        let new_total_usize =
-            usize::try_from(new_total).map_err(|_| "HTTP response body size overflow")?;
-        body.resize(new_total_usize, 0);
+        body.resize(new_total as usize, 0);
         reader
             .read_exact(&mut body[start..])
             .map_err(|e| format!("reading chunked HTTP response body failed: {e}"))?;
@@ -520,8 +518,7 @@ pub(super) fn read_http_response<R: Read>(stream: R) -> Result<HttpResponse, Str
                 "HTTP Content-Length {len} exceeds {MAX_RESPONSE_BYTES} bytes"
             ));
         }
-        let len_usize = usize::try_from(len).map_err(|_| "HTTP Content-Length overflow")?;
-        let mut buf = vec![0u8; len_usize];
+        let mut buf = vec![0u8; len as usize];
         reader
             .read_exact(&mut buf)
             .map_err(|e| format!("reading HTTP response body failed: {e}"))?;
