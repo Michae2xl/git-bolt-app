@@ -25,6 +25,28 @@ impl CommitCheck {
     }
 }
 
+// Leave room for the remediation text and an omission notice.
+const MAX_SUMMARY_BYTES: usize = 60 * 1024;
+const TABLE_BUDGET: usize = MAX_SUMMARY_BYTES - 1024;
+
+fn table_detail(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        if out.len() >= 768 {
+            out.push('…');
+            break;
+        }
+        match ch {
+            '|' => out.push_str("&#124;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Aggregated verification result for all commits in a pull request.
 #[derive(Debug, Clone)]
 pub struct PrVerification {
@@ -44,22 +66,14 @@ impl PrVerification {
         self.commits.iter().filter(|c| !c.is_verified()).count()
     }
 
-    /// Render a concise GitHub Check Run `(title, summary_markdown)` pair.
-    pub fn to_check_output(&self) -> (String, String) {
-        let total = self.commits.len();
-        let failed_count = self.failed_count();
-        let title = if failed_count == 0 && total > 0 {
-            format!("All {total} commit(s) carry valid git-bolt BLAKE3 commitments")
-        } else if total == 0 {
-            "No commits found in pull request range".to_string()
-        } else {
-            format!("{failed_count} of {total} commit(s) failed strict git-bolt verification")
-        };
-
+    fn check_table<'a>(commits: impl Iterator<Item = &'a CommitCheck>) -> (String, usize, usize) {
+        let mut shown = 0;
+        let mut failures = 0;
         let mut md = String::new();
         md.push_str("| Commit | Status | BLAKE3 ID / Reason |\n");
         md.push_str("|---|---|---|\n");
-        for c in &self.commits {
+        for c in commits {
+            let before = md.len();
             let short = &c.sha1[..c.sha1.len().min(12)];
             match &c.status {
                 CommitmentStatus::Verified => {
@@ -79,18 +93,64 @@ impl PrVerification {
                 CommitmentStatus::Unsupported { algorithms } => {
                     md.push_str(&format!(
                         "| `{short}` | **Unsupported** | Unknown algorithms: {} |\n",
-                        algorithms.join(", ")
+                        table_detail(&algorithms.join(", "))
                     ));
                 }
                 CommitmentStatus::Malformed { message } => {
+                    let message = table_detail(message);
                     md.push_str(&format!("| `{short}` | **Malformed** | {message} |\n"));
                 }
                 CommitmentStatus::DigestMismatch { message } => {
+                    let message = table_detail(message);
                     md.push_str(&format!(
                         "| `{short}` | **Digest mismatch** | {message} |\n"
                     ));
                 }
             }
+
+            if md.len() > TABLE_BUDGET {
+                md.truncate(before);
+                break;
+            }
+
+            shown += 1;
+            failures += usize::from(!c.is_verified());
+        }
+        (md, shown, failures)
+    }
+
+    /// Render a concise GitHub Check Run `(title, summary_markdown)` pair.
+    pub fn to_check_output(&self) -> (String, String) {
+        let total = self.commits.len();
+        let failed_count = self.failed_count();
+        let title = if failed_count == 0 && total > 0 {
+            format!("All {total} commit(s) carry valid git-bolt BLAKE3 commitments")
+        } else if total == 0 {
+            "No commits found in pull request range".to_string()
+        } else {
+            format!("{failed_count} of {total} commit(s) failed strict git-bolt verification")
+        };
+
+        let (mut md, shown, _) = Self::check_table(self.commits.iter());
+        if shown < total {
+            // Keep ordinary results in commit order. On overflow, show failures
+            // requiring investigation before missing headers and successful rows.
+            let priority = self
+                .commits
+                .iter()
+                .filter(|c| !c.is_verified() && c.status != CommitmentStatus::Absent)
+                .chain(
+                    self.commits
+                        .iter()
+                        .filter(|c| c.status == CommitmentStatus::Absent),
+                )
+                .chain(self.commits.iter().filter(|c| c.is_verified()));
+            let (table, shown, failures) = Self::check_table(priority);
+            md = table;
+            md.push_str(&format!(
+                "\nShowing {shown} of {total} commits, failures first ({} failures omitted). All {total} were checked.\n",
+                failed_count - failures,
+            ));
         }
 
         if failed_count > 0 {

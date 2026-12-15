@@ -4,6 +4,8 @@ A minimal, zero-`unsafe` Rust GitHub App that enforces [`git-bolt`](https://gith
 
 ## What it checks
 
+The verdict covers the entire commit range. If the table would exceed the summary budget, the App shows failures first and reports the number of omitted commits and failures.
+
 On every `pull_request` (`opened`, `synchronize`, `reopened`) and `check_suite` / `check_run` (`rerequested`) webhook:
 
 1. Verifies GitHub's `X-Hub-Signature-256` HMAC-SHA256 signature in constant time.
