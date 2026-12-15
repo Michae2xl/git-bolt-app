@@ -260,32 +260,124 @@ pub(crate) fn run_git_output_with_env(
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
-    let mut child = cmd
+    let child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn git: {e}"))?;
-    let deadline = Instant::now() + GIT_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!(
-                        "git {:?} timed out after {}s",
-                        args,
-                        GIT_TIMEOUT.as_secs()
-                    ));
-                }
-                thread::sleep(Duration::from_millis(25));
+    collect_git_output(child, args, GIT_TIMEOUT)
+}
+
+type PipeReader = thread::JoinHandle<std::io::Result<Vec<u8>>>;
+
+fn drain(mut pipe: impl std::io::Read + Send + 'static) -> std::io::Result<PipeReader> {
+    thread::Builder::new().spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
+fn collect_git_output(
+    mut child: std::process::Child,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    // A full pipe can block Git before it exits. Drain both streams concurrently
+    // while retaining the ability to kill and reap Git on timeout.
+    let deadline = Instant::now() + timeout;
+    let result = (|| {
+        let stdout = drain(child.stdout.take().expect("piped stdout"))
+            .map_err(|e| format!("start git stdout reader: {e}"))?;
+        let stderr = drain(child.stderr.take().expect("piped stderr"))
+            .map_err(|e| format!("start git stderr reader: {e}"))?;
+        loop {
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|e| format!("wait on git failed: {e}"))?
+                && stdout.is_finished()
+                && stderr.is_finished()
+            {
+                let collect = |reader: PipeReader| {
+                    reader
+                        .join()
+                        .map_err(|_| "git output reader panicked".to_string())?
+                        .map_err(|e| format!("collect git output failed: {e}"))
+                };
+                return Ok(std::process::Output {
+                    status,
+                    stdout: collect(stdout)?,
+                    stderr: collect(stderr)?,
+                });
             }
-            Err(e) => {
-                let _ = child.kill();
-                return Err(format!("wait on git failed: {e}"));
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "git {args:?} timed out after {}s",
+                    timeout.as_secs()
+                ));
             }
+            thread::sleep(Duration::from_millis(25));
         }
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
-    child
-        .wait_with_output()
-        .map_err(|e| format!("collect git output failed: {e}"))
+    result
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+    use crate::tempdir::TempDir;
+
+    #[test]
+    fn git_output_larger_than_a_pipe_is_captured_in_full() {
+        let temp = TempDir::with_prefix("git-bolt-large-output-").unwrap();
+        let value = "a".repeat(2 * 1024 * 1024);
+        std::fs::write(
+            temp.path().join("large.cfg"),
+            format!("[test]\nvalue = {value}\n"),
+        )
+        .unwrap();
+        let out = run_git_capture(
+            Some(temp.path()),
+            &["config", "--file", "large.cfg", "--get", "test.value"],
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.len(), value.len() + 1);
+        assert_eq!(out.strip_suffix('\n'), Some(value.as_str()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stderr_and_nonzero_exit_are_preserved() {
+        let child = Command::new("sh")
+            .args([
+                "-c",
+                "printf '\\377'; head -c 1048576 /dev/zero >&2; exit 7",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = collect_git_output(child, &["test"], Duration::from_secs(10)).unwrap();
+        assert_eq!(out.status.code(), Some(7));
+        assert_eq!(out.stdout, [0xff]);
+        assert_eq!(out.stderr.len(), 1024 * 1024);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deadline_still_stops_a_stalled_process() {
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        let err = collect_git_output(child, &["test"], Duration::from_secs(1)).unwrap_err();
+        assert!(err.contains("timed out after 1s"));
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
 }
