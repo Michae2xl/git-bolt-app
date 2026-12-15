@@ -73,7 +73,7 @@ impl PrVerification {
                 }
                 CommitmentStatus::Stale => {
                     md.push_str(&format!(
-                        "| `{short}` | **Stale** | Stale `bolt-*` headers (re-commit with git-bolt) |\n"
+                        "| `{short}` | **Stale** | Stale `bolt-*` headers |\n"
                     ));
                 }
                 CommitmentStatus::Unsupported { algorithms } => {
@@ -94,11 +94,29 @@ impl PrVerification {
         }
 
         if failed_count > 0 {
-            md.push_str("\n### How to fix\n\n");
-            md.push_str("1. Install and enable `git-bolt` locally:\n");
-            md.push_str("   ```sh\n   git bolt enable --local\n   ```\n");
-            md.push_str("2. Rewrite the branch commits so every commit carries verified `bolt-*` headers:\n");
-            md.push_str("   ```sh\n   git rebase --force-rebase origin/main\n   git push --force-with-lease\n   ```\n");
+            let only_missing = self
+                .commits
+                .iter()
+                .all(|c| c.is_verified() || c.status == CommitmentStatus::Absent);
+            if only_missing {
+                md.push_str(
+                    "\n### How to fix missing headers\n\n\
+                     Check `git bolt --version` and your existing hooks. To stamp future commits \
+                     in this repository, use the command for your installed CLI on Git 2.56+.\n\n\
+                     - **2.x** `git bolt enable --local --stamp-commits`\n\
+                     - **1.x** `git bolt enable --local`\n\n\
+                     On 2.x, `--local` alone enables verification without stamping. \
+                     Stamping changes commit IDs and can prompt you to sign again.\n\n\
+                     Existing PR commits still need valid headers. Coordinate with the maintainer \
+                     before rewriting shared history.\n",
+                );
+            } else {
+                md.push_str(
+                    "\n### Review required\n\n\
+                     Investigate the reported failures with a maintainer before changing any commits. \
+                     Compare the affected commits with a verified copy of the repository.\n",
+                );
+            }
         }
         (title, md)
     }

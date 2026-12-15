@@ -4,7 +4,7 @@ use git_bolt::git::{GitRepo, ObjKind};
 use git_bolt::hex::decode_lower_hex;
 use git_bolt_app::merge::{MergeRequest, execute_merge_against_remote, sanitize_comment_error};
 use git_bolt_app::tempdir::TempDir;
-use git_bolt_app::verify::verify_pr_commits;
+use git_bolt_app::verify::{CommitCheck, PrVerification, verify_pr_commits};
 use git_bolt_app::webhook::{
     MergeMode, WebhookJob, is_valid_branch_name, is_valid_github_clone_url, is_valid_sha,
     parse_event, parse_merge_command_body, parse_webhook_job, sign_payload, verify_signature,
@@ -131,6 +131,8 @@ fn pr_with_all_bolt_commits_passes_verification() {
     let (title, summary) = res.to_check_output();
     assert!(title.contains("All 2 commit(s) carry valid git-bolt BLAKE3 commitments"));
     assert!(summary.contains("Verified"));
+    assert!(!summary.contains("git bolt enable"));
+    assert!(!summary.contains("Review required"));
 }
 
 #[test]
@@ -149,7 +151,11 @@ fn pr_with_plain_headerless_commit_fails_and_names_offender() {
     let (title, summary) = res.to_check_output();
     assert!(title.contains("1 of 2 commit(s) failed"));
     assert!(summary.contains(&c2_plain[..12]));
-    assert!(summary.contains("How to fix"));
+    assert!(summary.contains("How to fix missing headers"));
+    assert!(summary.contains("**2.x** `git bolt enable --local --stamp-commits`"));
+    assert!(summary.contains("**1.x** `git bolt enable --local`"));
+    assert!(!summary.contains("git rebase"));
+    assert!(!summary.contains("git push"));
 }
 
 #[test]
@@ -190,6 +196,47 @@ fn pr_with_tampered_bolt_tree_header_fails_with_digest_mismatch() {
         res.commits[0].status,
         CommitmentStatus::DigestMismatch { .. }
     ));
+    let (_, summary) = res.to_check_output();
+    assert!(summary.contains("Review required"));
+    assert!(!summary.contains("git bolt enable"));
+    assert!(!summary.contains("git rebase"));
+    assert!(!summary.contains("git push"));
+}
+
+#[test]
+fn missing_headers_do_not_hide_other_verification_failures() {
+    for status in [
+        CommitmentStatus::Stale,
+        CommitmentStatus::Unsupported {
+            algorithms: vec!["unknown".into()],
+        },
+        CommitmentStatus::Malformed {
+            message: "incomplete header".into(),
+        },
+        CommitmentStatus::DigestMismatch {
+            message: "tree mismatch".into(),
+        },
+    ] {
+        let res = PrVerification {
+            commits: vec![
+                CommitCheck {
+                    sha1: "a".repeat(40),
+                    blake3_id: None,
+                    status: CommitmentStatus::Absent,
+                },
+                CommitCheck {
+                    sha1: "b".repeat(40),
+                    blake3_id: None,
+                    status,
+                },
+            ],
+        };
+        let (_, summary) = res.to_check_output();
+        assert!(summary.contains("Review required"));
+        assert!(!summary.contains("git bolt enable"));
+        assert!(!summary.contains("git rebase"));
+        assert!(!summary.contains("git push"));
+    }
 }
 
 #[test]
