@@ -169,7 +169,7 @@ fn pr_with_tampered_bolt_tree_header_fails_with_digest_mismatch() {
     let mut tampered = String::new();
     let mut flipped = false;
     for line in raw.lines() {
-        if line.starts_with("bolt-tree ") {
+        if line.starts_with("bolt-links ") || line.starts_with("bolt-tree ") {
             let mut chars: Vec<char> = line.chars().collect();
             let last = chars.len() - 1;
             chars[last] = if chars[last] == '0' { '1' } else { '0' };
@@ -181,7 +181,10 @@ fn pr_with_tampered_bolt_tree_header_fails_with_digest_mismatch() {
             tampered.push('\n');
         }
     }
-    assert!(flipped, "expected bolt-tree header in carrying commit");
+    assert!(
+        flipped,
+        "expected bolt-links or bolt-tree header in carrying commit"
+    );
 
     let repo = GitRepo::open(Some(tmp.path())).unwrap();
     let bad_oid = repo
@@ -483,18 +486,24 @@ fn merge_time_stamping_refuses_tampered_pr_conflicts_and_concurrent_base_advance
     let (remote, work, base_sha, good_head) = setup_remote_with_pr(21, "t.txt", "ok\n", true);
     let raw = git(work.path(), &["cat-file", "commit", &good_head]);
     let mut tampered = String::new();
+    let mut flipped = false;
     for line in raw.lines() {
-        if line.starts_with("bolt-tree ") {
+        if line.starts_with("bolt-links ") || line.starts_with("bolt-tree ") {
             let mut chars: Vec<char> = line.chars().collect();
             let last = chars.len() - 1;
             chars[last] = if chars[last] == '0' { '1' } else { '0' };
             tampered.extend(chars);
             tampered.push('\n');
+            flipped = true;
         } else {
             tampered.push_str(line);
             tampered.push('\n');
         }
     }
+    assert!(
+        flipped,
+        "expected bolt-links or bolt-tree header in carrying commit"
+    );
     let wrepo = GitRepo::open(Some(work.path())).unwrap();
     let bad_oid = wrepo
         .hash_object_write(ObjKind::Commit, tampered.as_bytes())

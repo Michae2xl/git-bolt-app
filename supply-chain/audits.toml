@@ -172,6 +172,12 @@ criteria = "agent-safe-to-deploy"
 delta = "1.3.0 -> 2.0.0"
 notes = "First-party Servil Software Factory release v2.0.0+blake3-929b0f7553d6b4df867bf0203964b54a742fc7328d7d06317cd391e39277bab0 (commit 7339927d; 4-builder reproducible .crate SHA-256 c5821c549888b7e51288c202a1ce080699be0f70bb2bf9d38cdbb705669dee27, BLAKE3 d83da257c8bcfb3d2a82f8967f71f27684177648b95b17b4aa8f6adf31dda06d): zero-mutation v2 redesign (read-only Notebook, signed anchor tags, .bolt/policy + .bolt/pins.lock, opt-in --stamp-commits), 100% 1.x wire & Rust API compatible, #![forbid(unsafe_code)], single runtime dep blake3-servil-core 0.20.0, 0 cargo-vet exemptions, 121/121 nextest, 12/12 smoke, 20/20 controls, Lean 4 proofs, and two published Chapter 5 pre-registered three-family security audits (audits/v2.0.0 + audits/v2.0.0-r2)."
 
+[[audits.git-bolt]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+delta = "2.0.0 -> 3.0.1"
+notes = "First-party Servil Software Factory release v3.0.1+blake3-63f254a8c4d9872aa9646253438c886404ae483b71319748d4b4716ad33c5f77 (commit 8a35bbe4; 4-machine reproducible .crate SHA-256 05047a0780fa7f6cf1cca9c40d46a8d16169a297a26e4a077c109ec87a09739e): copy-safe bolt-links blake3-v3 commit headers, GBFR v4 durable frontier checkpoints (161x on 60k-commit warm hooks), fail-closed tree-mode fix (GHSA-7ppm-c92j-8qw4), hook GIT_DIR fix (#168), #![forbid(unsafe_code)], single runtime dep blake3-servil-core 0.20.0, 0 cargo-vet exemptions, 194/194 nextest, 67/67 controls, Lean 4.36.0 proofs, and two published Chapter 5 pre-registered 3-family audits (audits/v3.0.0 + audits/v3.0.0-r2)."
+
 [[audits.icu_locale_core]]
 who = "Devon Jonte <devonjonte@users.noreply.github.com>"
 criteria = "agent-safe-to-deploy"
